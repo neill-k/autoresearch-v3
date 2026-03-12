@@ -340,6 +340,8 @@ def planner_due(
         if queued_speedrun_experiment_count_for_baseline(conn, baseline["baseline_commit"]) >= min_queue_value:
             return False
         last_run = latest_planner_run(conn)
+        if last_run is not None and last_run["baseline_commit"] != baseline["baseline_commit"]:
+            return True
     if last_run is None:
         return True
     created_at = parse_iso(last_run["created_at"])

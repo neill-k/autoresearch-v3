@@ -11,12 +11,21 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from speedrun_db import SpeedrunWorkspace, connect_workspace, get_speedrun_baseline, get_speedrun_config, init_speedrun_db
+from speedrun_db import (
+    SpeedrunWorkspace,
+    connect_workspace,
+    get_speedrun_baseline,
+    get_speedrun_config,
+    init_speedrun_db,
+    set_speedrun_baseline,
+    utc_now,
+)
 from speedrun_loop import (
     execute_once,
     executor_speedrun,
     init_speedrun_loop,
     plan_once,
+    planner_due,
     recover_abandoned_planner_runs,
     run_until_idle,
     sync_worktree_overlay,
@@ -198,6 +207,19 @@ class SpeedrunLoopTests(unittest.TestCase):
         config = get_speedrun_config(self.workspace)
         self.assertEqual(config["planner_batch_size"], 6)
         self.assertEqual(config["planner_interval_minutes"], 30)
+
+    def test_planner_due_ignores_cooldown_after_baseline_change(self) -> None:
+        with connect_workspace(self.workspace) as conn:
+            baseline = get_speedrun_baseline(conn)
+            conn.execute(
+                """
+                INSERT INTO speedrun_planner_runs (created_at, baseline_commit, status, trigger_reason)
+                VALUES (?, ?, 'completed', 'test')
+                """,
+                (utc_now(), baseline["baseline_commit"]),
+            )
+            set_speedrun_baseline(conn, "deadbee")
+        self.assertTrue(planner_due(self.workspace))
 
     def test_sync_worktree_overlay_skips_cached_dataset_shards(self) -> None:
         target = self.root / "overlay-target"
