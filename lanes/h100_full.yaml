@@ -1,0 +1,13 @@
+name: h100_full
+hardware: h100
+kind: validation
+candidate_classes:
+  - ml
+  - hybrid
+  - systems
+expected_proxy_signature: both
+description: Full official 8xH100 validation lane with upstream defaults intact.
+launcher:
+  nproc_per_node: 8
+  torchrun_args:
+    - --standalone

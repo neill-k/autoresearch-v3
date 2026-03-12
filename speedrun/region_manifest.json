@@ -1,0 +1,70 @@
+{
+  "version": 1,
+  "surfaces": {
+    "optimizer": {
+      "description": "NorMuon/Adam update rules, parameter tables, and optimizer-local schedules.",
+      "files": [
+        "speedrun/train_gpt.py"
+      ],
+      "anchors": [
+        "class ParamConfig",
+        "class NorMuonAndAdam",
+        "def get_muon_momentum",
+        "def _adam_update",
+        "def _normuon_update"
+      ]
+    },
+    "schedule": {
+      "description": "Training step budgets, validation cadence, stage boundaries, MTP schedule, batch schedule, and sequence-length schedule.",
+      "files": [
+        "speedrun/train_gpt.py"
+      ],
+      "anchors": [
+        "class Hyperparameters",
+        "class TrainingStage",
+        "class TrainingSchedule",
+        "BASE_TRAINING_STAGES = [",
+        "training_schedule = TrainingSchedule"
+      ]
+    },
+    "architecture": {
+      "description": "Model topology, attention layout, embeddings, gates, and forward-pass structure.",
+      "files": [
+        "speedrun/train_gpt.py"
+      ],
+      "anchors": [
+        "class CastedLinearT",
+        "class Yarn",
+        "class CausalSelfAttention",
+        "class GPT"
+      ]
+    },
+    "kernels": {
+      "description": "Triton and custom-kernel paths, fused ops, and transpose helpers.",
+      "files": [
+        "speedrun/train_gpt.py",
+        "speedrun/triton_kernels.py"
+      ],
+      "anchors": [
+        "nanogpt::mm_t",
+        "nanogpt::mm_t_backward",
+        "def polar_express",
+        "transpose_add",
+        "transpose_copy"
+      ]
+    },
+    "systems": {
+      "description": "Communication ordering, sparse comms, data loading, and asynchronous runtime behavior.",
+      "files": [
+        "speedrun/train_gpt.py"
+      ],
+      "anchors": [
+        "def _sparse_comms_active",
+        "def sparse_comms_start",
+        "def sparse_comms_share_indexes",
+        "def distributed_data_generator",
+        "class TrainingManager"
+      ]
+    }
+  }
+}

@@ -4,6 +4,38 @@
 
 The v1 repo centered on one long-lived orchestrator chat that kept experiment context in-session and iterated directly on `train.py`. This repo narrows the search space to `optimizer.py`, moves runtime state into `state/autoresearch.db`, and uses short-lived planner calls plus deterministic local services for execution, bookkeeping, packaging, and validation import.
 
+## Speedrun Scaffold
+
+This repo now also vendors the authoritative `modded-nanogpt` tree under `speedrun/`. That subtree is the code under test for the live NanoGPT race, while `autoresearch-v3` remains the control plane around it.
+
+The first integration layer is intentionally narrow:
+
+- `speedrun/train_gpt.py` now accepts inert environment-driven proxy overrides for step budgets, validation cadence/tokens, stage batch multipliers, stage sequence-length multipliers, and checkpoint-based early stopping.
+- The same script can emit machine-readable metrics JSON via `OPTISEARCH_METRICS_PATH`.
+- `speedrun/region_manifest.json` declares the planner-facing change surfaces (`optimizer`, `schedule`, `architecture`, `kernels`, `systems`).
+- `lanes/*.yaml` defines the initial GB10 smoke/proxy lanes plus H100 short/full validation lanes.
+- `scripts/run_speedrun_lane.py`, `scripts/admissibility.py`, `scripts/golden_stream_test.py`, and `scripts/golden_numeric_test.py` provide the first control-plane hooks for lane execution and admissibility/invariance checks.
+
+The existing optimizer-only planner/executor loop is still present for the old `optimizer.py` workflow. The speedrun path now has its own SQLite-backed planner/executor service that promotes candidates locally through GB10 lanes to `ready_for_h100_validation`; importing remote H100 validation is still the remaining step before full trunk advancement.
+
+## Codex-Native Guidance
+
+This repo now carries durable Codex-facing guidance in:
+
+- `AGENTS.md` — the benchmark contract, admissibility rules, promotion gates, and required artifacts
+- `.codex/config.toml` — repo-local Codex execution defaults
+- `.codex/skills/*/SKILL.md` — reusable speedrun workflows for admissibility, proxy execution, comparison, and lab notes
+
+The speedrun loop also writes a structured local artifact bundle for each planned experiment:
+
+- `proposal.json`
+- `candidate.diff`
+- `trace.jsonl`
+- `score.json`
+- `labnote.md`
+
+These live under `state/speedrun_runs/exp-XXXX/` alongside the lane metrics and log files.
+
 ## How it works
 
 The repo is still intentionally small, but the control loop is split across a few components:
@@ -108,3 +140,7 @@ python scripts/import_validation.py validation_outbox/validation-exp-0001
 ```
 
 The importer merges those results back into SQLite while the local GB10 loop keeps running.
+
+## Local Smoke Runs
+
+For operator-path smoke tests without real training, the repo includes `scripts/fake_speedrun_lane_runner.py`. Point `state/config.json` at that script via `speedrun.runner_script` to exercise the planner/executor CLI and artifact pipeline end-to-end without requiring a live GPU benchmark run.

@@ -2,6 +2,8 @@
 
 This project is an experiment in autonomous optimizer research. The system should improve `optimizer.py` through disciplined iteration, but unlike v1 it does that through a planner/executor service loop instead of a single long-lived orchestrator chat.
 
+Note: the repo now also contains a vendored `speedrun/` control plane for the live NanoGPT race. That path now has a planner/executor service through local GB10 promotion to `ready_for_h100_validation`; importing remote H100 validation is still the remaining authority step.
+
 ## Operating model
 
 The v2 loop is split across four responsibilities:

@@ -1,0 +1,16 @@
+name: h100_short
+hardware: h100
+kind: validation
+candidate_classes:
+  - ml
+  - hybrid
+  - systems
+expected_proxy_signature: both
+description: Full-fidelity 8xH100 run that stops after the first official validation checkpoint beyond step 0.
+launcher:
+  nproc_per_node: 8
+  torchrun_args:
+    - --standalone
+overrides:
+  val_loss_every: 250
+  early_stop_after_checkpoint: 2

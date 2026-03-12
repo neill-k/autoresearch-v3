@@ -1,0 +1,29 @@
+name: gb10_smoke
+hardware: gb10
+kind: proxy
+candidate_classes:
+  - ml
+  - hybrid
+  - systems
+expected_proxy_signature: both
+description: Minimal compile-and-sanity lane for numerics, memory, and metrics/log parsing.
+launcher:
+  nproc_per_node: 1
+  torchrun_args:
+    - --standalone
+overrides:
+  num_scheduled_iterations: 12
+  num_extension_iterations: 0
+  val_tokens: 262144
+  val_loss_every: 4
+  stage_batch_multipliers:
+    - 0.125
+    - 0.0625
+    - 0.041667
+    - 0.041667
+  stage_seq_len_multipliers:
+    - 0.5
+    - 0.5
+    - 0.5
+    - 0.5
+  early_stop_after_checkpoint: 4

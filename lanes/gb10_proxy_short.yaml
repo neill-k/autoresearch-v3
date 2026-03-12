@@ -1,0 +1,28 @@
+name: gb10_proxy_short
+hardware: gb10
+kind: proxy
+candidate_classes:
+  - ml
+  - hybrid
+  - systems
+expected_proxy_signature: both
+description: Short-horizon proxy lane that still crosses the major schedule transitions.
+launcher:
+  nproc_per_node: 1
+  torchrun_args:
+    - --standalone
+overrides:
+  num_scheduled_iterations: 84
+  num_extension_iterations: 12
+  val_tokens: 1048576
+  val_loss_every: 28
+  stage_batch_multipliers:
+    - 0.125
+    - 0.0625
+    - 0.041667
+    - 0.041667
+  stage_seq_len_multipliers:
+    - 0.5
+    - 0.5
+    - 0.5
+    - 0.5

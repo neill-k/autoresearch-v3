@@ -124,7 +124,14 @@ def run_claude_json(prompt: str, *, cwd: Path, schema: dict, model: str | None =
     raise ValueError("claude JSON response was not an object")
 
 
-def _run_codex_json(prompt: str, *, cwd: Path, schema: dict) -> dict:
+def run_codex_json(
+    prompt: str,
+    *,
+    cwd: Path,
+    schema: dict,
+    model: str | None = None,
+    sandbox: str = "read-only",
+) -> dict:
     with tempfile.NamedTemporaryFile(mode="w", suffix=".json", prefix="codex_schema_", delete=False) as sf:
         sf.write(json.dumps(schema))
         schema_path = sf.name
@@ -133,11 +140,13 @@ def _run_codex_json(prompt: str, *, cwd: Path, schema: dict) -> dict:
     try:
         cmd = [
             "codex", "exec",
-            "--sandbox", "read-only",
-            "--dangerously-bypass-approvals-and-sandbox",
+            "-c", 'approval_policy="never"',
+            "--sandbox", sandbox,
             "--output-schema", schema_path,
             "-o", output_path,
         ]
+        if model:
+            cmd += ["--model", model]
         _run_with_hard_timeout(cmd, cwd=cwd, input=prompt, timeout=_council_timeout_seconds())
         return json.loads(Path(output_path).read_text())
     finally:
@@ -146,6 +155,25 @@ def _run_codex_json(prompt: str, *, cwd: Path, schema: dict) -> dict:
                 os.unlink(p)
             except OSError:
                 pass
+
+
+def run_agent_json(
+    prompt: str,
+    *,
+    cwd: Path,
+    schema: dict,
+    backend: str | None = None,
+    model: str | None = None,
+    sandbox: str = "read-only",
+) -> dict:
+    selected = (backend or os.getenv("AGENT_BACKEND") or "claude").strip().lower()
+    if selected == "codex":
+        return run_codex_json(prompt, cwd=cwd, schema=schema, model=model, sandbox=sandbox)
+    if selected == "claude":
+        return run_claude_json(prompt, cwd=cwd, schema=schema, model=model)
+    if selected == "gemini":
+        return _run_gemini_json(prompt, cwd=cwd, schema=schema)
+    raise ValueError(f"unknown agent backend: {selected}")
 
 
 def _extract_json(text: str) -> dict:
@@ -244,7 +272,7 @@ _TEXT_RUNNERS = {
 
 _JSON_RUNNERS = {
     "claude": lambda prompt, *, cwd, schema: run_claude_json(prompt, cwd=cwd, schema=schema, model=planner_model()),
-    "codex": _run_codex_json,
+    "codex": lambda prompt, *, cwd, schema: run_codex_json(prompt, cwd=cwd, schema=schema),
     "gemini": _run_gemini_json,
 }
 
