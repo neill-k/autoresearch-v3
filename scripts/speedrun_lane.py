@@ -16,6 +16,9 @@ LANES_DIR = ROOT / "lanes"
 TRAIN_SCRIPT = "speedrun/train_gpt.py"
 ENV_KEY_MAP = {
     "early_stop_after_checkpoint": "OPTISEARCH_EARLY_STOP_AFTER_CHECKPOINT",
+    "local_attn_backend": "OPTISEARCH_LOCAL_ATTN_BACKEND",
+    "local_compile_mode": "OPTISEARCH_LOCAL_COMPILE_MODE",
+    "local_kernel_mode": "OPTISEARCH_LOCAL_KERNEL_MODE",
     "num_extension_iterations": "OPTISEARCH_NUM_EXTENSION_ITERATIONS",
     "num_scheduled_iterations": "OPTISEARCH_NUM_SCHEDULED_ITERATIONS",
     "stage_batch_multipliers": "OPTISEARCH_STAGE_BATCH_MULTIPLIERS",
@@ -24,9 +27,20 @@ ENV_KEY_MAP = {
     "stream_dump_path": "OPTISEARCH_STREAM_DUMP_PATH",
     "stream_dump_preview_tokens": "OPTISEARCH_STREAM_DUMP_PREVIEW_TOKENS",
     "stream_dump_splits": "OPTISEARCH_STREAM_DUMP_SPLITS",
+    "val_batch_size": "OPTISEARCH_VAL_BATCH_SIZE",
     "val_loss_every": "OPTISEARCH_VAL_LOSS_EVERY",
     "val_tokens": "OPTISEARCH_VAL_TOKENS",
 }
+CUDA12_RUNTIME_PATH_CANDIDATES = (
+    Path("/usr/local/lib/ollama/cuda_v12"),
+    Path("/usr/local/cuda-12.8/targets/sbsa-linux/lib"),
+    Path("/usr/local/cuda/compat"),
+)
+PTXAS_PATH_CANDIDATES = (
+    Path("/usr/local/cuda/bin/ptxas"),
+    Path("/usr/local/cuda-13.0/bin/ptxas"),
+    Path("/usr/local/cuda-13/bin/ptxas"),
+)
 
 
 def resolve_lane_path(lane: str | Path) -> Path:
@@ -64,6 +78,36 @@ def _encode_env_value(value: Any) -> str:
     return str(value)
 
 
+def _prepend_env_path(existing: str | None, prefix: str) -> str:
+    parts = [prefix]
+    if existing:
+        parts.extend(segment for segment in existing.split(":") if segment)
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for segment in parts:
+        if segment in seen:
+            continue
+        seen.add(segment)
+        ordered.append(segment)
+    return ":".join(ordered)
+
+
+def runtime_env_overrides() -> dict[str, str]:
+    env = {
+        "DATA_PATH": str(ROOT / "speedrun"),
+        "HF_HUB_DISABLE_XET": "1",
+    }
+    for candidate in PTXAS_PATH_CANDIDATES:
+        if candidate.exists():
+            env["TRITON_PTXAS_PATH"] = str(candidate)
+            break
+    for candidate in CUDA12_RUNTIME_PATH_CANDIDATES:
+        if (candidate / "libcudart.so.12").exists():
+            env["LD_LIBRARY_PATH"] = _prepend_env_path(os.environ.get("LD_LIBRARY_PATH"), str(candidate))
+            break
+    return env
+
+
 def lane_overrides_to_env(
     lane: dict[str, Any],
     *,
@@ -74,6 +118,7 @@ def lane_overrides_to_env(
     stream_dump_path: str | None = None,
 ) -> dict[str, str]:
     env: dict[str, str] = {
+        **runtime_env_overrides(),
         "OPTISEARCH_PROXY_LANE": str(lane["name"]),
     }
     if candidate_commit:

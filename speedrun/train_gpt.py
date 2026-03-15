@@ -17,7 +17,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
-from itertools import accumulate, pairwise
+from itertools import accumulate, cycle, pairwise
 from pathlib import Path
 import gc
 
@@ -35,12 +35,37 @@ import torch.nn.functional as F
 
 # torch._inductor.config.coordinate_descent_tuning = True # we have banned this flag for new records because it causes compilation to take 30min
 from kernels import get_kernel
+from local_attention import (
+    EAGER_COMPILE_MODE,
+    SDPA_BACKEND,
+    packed_sdpa_varlen_attention,
+    resolve_local_attn_backend,
+    resolve_local_compile_mode,
+)
+from local_kernels import (
+    EAGER_KERNEL_MODE,
+    ba_plus_caa as eager_ba_plus_cAA,
+    relu_squared_mlp as eager_relu_squared_mlp,
+    resolve_local_kernel_mode,
+    softcapped_cross_entropy as eager_softcapped_cross_entropy,
+    transpose_add as eager_transpose_add,
+    transpose_copy as eager_transpose_copy,
+    xtx as eager_XTX,
+    xxt as eager_XXT,
+)
 from torch import Tensor, nn
 
-from triton_kernels import XXT, XTX, ba_plus_cAA, FusedLinearReLUSquareFunction, FusedSoftcappedCrossEntropy, transpose_add, transpose_copy
+from triton_kernels import (
+    XXT as triton_XXT,
+    XTX as triton_XTX,
+    FusedLinearReLUSquareFunction as TritonFusedLinearReLUSquareFunction,
+    FusedSoftcappedCrossEntropy as TritonFusedSoftcappedCrossEntropy,
+    ba_plus_cAA as triton_ba_plus_cAA,
+    transpose_add as triton_transpose_add,
+    transpose_copy as triton_transpose_copy,
+)
 # Fused triton kernel: relu(x @ W1.T)^2 @ W2.T
 # https://arxiv.org/abs/2109.08668v2; ~1-2% better than GELU; suggested by @SKYLINEZ007 and @Grad62304977
-ReLUSqrdMLP = FusedLinearReLUSquareFunction.apply
 
 dynamo.config.recompile_limit = 64
 
@@ -100,9 +125,13 @@ class ProxyControl:
     num_scheduled_iterations: int | None
     num_extension_iterations: int | None
     val_tokens: int | None
+    val_batch_size: int | None
     val_loss_every: int | None
     stage_batch_multipliers: list[float]
     stage_seq_len_multipliers: list[float]
+    local_attn_backend: str
+    local_compile_mode: str
+    local_kernel_mode: str
 
 
 def load_proxy_control(num_stages: int) -> ProxyControl:
@@ -124,6 +153,7 @@ def load_proxy_control(num_stages: int) -> ProxyControl:
         num_scheduled_iterations=_env_int("OPTISEARCH_NUM_SCHEDULED_ITERATIONS"),
         num_extension_iterations=_env_int("OPTISEARCH_NUM_EXTENSION_ITERATIONS"),
         val_tokens=_env_int("OPTISEARCH_VAL_TOKENS"),
+        val_batch_size=_env_int("OPTISEARCH_VAL_BATCH_SIZE"),
         val_loss_every=_env_int("OPTISEARCH_VAL_LOSS_EVERY"),
         stage_batch_multipliers=_env_float_list(
             "OPTISEARCH_STAGE_BATCH_MULTIPLIERS",
@@ -135,6 +165,9 @@ def load_proxy_control(num_stages: int) -> ProxyControl:
             [1.0] * num_stages,
             expected_len=num_stages,
         ),
+        local_attn_backend=resolve_local_attn_backend(),
+        local_compile_mode=resolve_local_compile_mode(),
+        local_kernel_mode=resolve_local_kernel_mode(),
     )
 
 # -----------------------------------------------------------------------------
@@ -155,6 +188,23 @@ PROXY_CONTROL = load_proxy_control(NUM_TRAINING_STAGES)
 if PROXY_CONTROL.seed is not None:
     torch.manual_seed(PROXY_CONTROL.seed + rank)
     np.random.seed(PROXY_CONTROL.seed + rank)
+
+if PROXY_CONTROL.local_kernel_mode == EAGER_KERNEL_MODE:
+    XXT = eager_XXT
+    XTX = eager_XTX
+    ba_plus_cAA = eager_ba_plus_cAA
+    transpose_add = eager_transpose_add
+    transpose_copy = eager_transpose_copy
+    ReLUSqrdMLP = eager_relu_squared_mlp
+    softcapped_cross_entropy = eager_softcapped_cross_entropy
+else:
+    XXT = triton_XXT
+    XTX = triton_XTX
+    ba_plus_cAA = triton_ba_plus_cAA
+    transpose_add = triton_transpose_add
+    transpose_copy = triton_transpose_copy
+    ReLUSqrdMLP = TritonFusedLinearReLUSquareFunction.apply
+    softcapped_cross_entropy = TritonFusedSoftcappedCrossEntropy.apply
 
 # -----------------------------------------------------------------------------
 # Custom operators: FP8 matmul by @YouJiacheng
@@ -266,9 +316,8 @@ polar_express_coeffs = [
     (2.3465413258596377, -1.7097828382687081, 0.42323551169305323)
 ]
 
-@torch.compile(dynamic=False, fullgraph=True) # Must use dynamic=False or else it's much slower
-def polar_express(grad_chunk: torch.Tensor, momentum_buffer: torch.Tensor, momentum_t: torch.Tensor,
-                  split_baddbmm: bool = False):
+def _polar_express_impl(grad_chunk: torch.Tensor, momentum_buffer: torch.Tensor, momentum_t: torch.Tensor,
+                        split_baddbmm: bool = False):
     """
     Fused Nesterov momentum + Polar Express Sign Method.
     Nesterov momentum is applied in FP32, then the result is cast to BF16 for polar express
@@ -346,6 +395,12 @@ def polar_express(grad_chunk: torch.Tensor, momentum_buffer: torch.Tensor, momen
             X, C = C, X  # Swap references to avoid unnecessary copies
 
     return X
+
+
+if PROXY_CONTROL.local_compile_mode == EAGER_COMPILE_MODE:
+    polar_express = _polar_express_impl
+else:
+    polar_express = torch.compile(dynamic=False, fullgraph=True)(_polar_express_impl)
 
 # -----------------------------------------------------------------------------
 # Sparse Comms for bigram embedding gradient reduce-scatter
@@ -1159,7 +1214,14 @@ class AttnArgs:
     ve_gate_w: torch.Tensor
     train_max_seq_len: torch.Tensor
 
-flash_attn_interface = get_kernel('varunneal/flash-attention-3').flash_attn_interface
+flash_attn_interface = None
+
+
+def get_flash_attn_interface():
+    global flash_attn_interface
+    if flash_attn_interface is None:
+        flash_attn_interface = get_kernel('varunneal/flash-attention-3').flash_attn_interface
+    return flash_attn_interface
 
 class CausalSelfAttention(nn.Module):
     def __init__(self, dim: int, head_dim: int, num_heads: int, paired: bool = False):
@@ -1223,10 +1285,29 @@ class CausalSelfAttention(nn.Module):
             seqlens = 2 * seqlens
             max_len = 2 * max_len
 
-        # use flash_attn over flex_attn @varunneal. flash_attn_varlen suggested by @YouJiacheng
-        y = flash_attn_interface.flash_attn_varlen_func(q[0], k[0], v[0], cu_seqlens_q=seqlens, cu_seqlens_k=seqlens,
-                                                        max_seqlen_q=max_len, max_seqlen_k=max_len,
-                                                        causal=True, softmax_scale=yarn.attn_scale, window_size=(bm_size, 0))
+        if PROXY_CONTROL.local_attn_backend == SDPA_BACKEND:
+            y = packed_sdpa_varlen_attention(
+                q,
+                k,
+                v,
+                seqlens=seqlens,
+                softmax_scale=yarn.attn_scale,
+                left_window=bm_size,
+            )
+        else:
+            # use flash_attn over flex_attn @varunneal. flash_attn_varlen suggested by @YouJiacheng
+            y = get_flash_attn_interface().flash_attn_varlen_func(
+                q[0],
+                k[0],
+                v[0],
+                cu_seqlens_q=seqlens,
+                cu_seqlens_k=seqlens,
+                max_seqlen_q=max_len,
+                max_seqlen_k=max_len,
+                causal=True,
+                softmax_scale=yarn.attn_scale,
+                window_size=(bm_size, 0),
+            )
         y = y.view(B, T, self.num_heads, self.head_dim)
         y = y * torch.sigmoid(F.linear(x[..., :12], attn_gate_w)).view(B, T, self.num_heads, 1)
         y = y.contiguous().view(B, T, self.num_heads * self.head_dim) # re-assemble all head outputs side by side
@@ -1448,7 +1529,15 @@ class GPT(nn.Module):
         # @Grad62304977 added tanh softcapping following Gemma 2 paper, @KoszarskyB reduced it from 30 to 15
         # @YouJiacheng shifted it by +15 (2*sigmoid(2*x)=tanh(x)+1). @classiclarryd updated to 23*sigmoid((logits+5)/7.5)
         if self.training:
-            loss_per_token = FusedSoftcappedCrossEntropy.apply(x.view(-1, x.size(-1)), target_seq, mtp_weights, self.lm_head.weight, self.lm_head.x_s, self.lm_head.w_s, self.lm_head.grad_s)
+            loss_per_token = softcapped_cross_entropy(
+                x.view(-1, x.size(-1)),
+                target_seq,
+                mtp_weights,
+                self.lm_head.weight,
+                self.lm_head.x_s,
+                self.lm_head.w_s,
+                self.lm_head.grad_s,
+            )
         else:
             logits = self.lm_head(x)
             logits = 23 * torch.sigmoid((logits + 5) / 7.5)
@@ -1567,7 +1656,8 @@ def distributed_data_generator(filename_pattern: str, num_tokens: int, max_seq_l
     if not files:
         raise FileNotFoundError(f"No files found for pattern: {filename_pattern}")
 
-    file_iter = iter(files)  # Use itertools.cycle(files) for multi-epoch training
+    local_proxy_cycle = bool(PROXY_CONTROL.proxy_lane) and align_to_bos and len(files) == 1
+    file_iter = cycle(files) if local_proxy_cycle else iter(files)
     tokens = _load_data_shard(next(file_iter))
     if align_to_bos:
         shard = Shard(tokens, world_size)
@@ -1648,7 +1738,7 @@ class Hyperparameters:
     val_files: str = os.path.join(data_path, "data/fineweb10B/fineweb_val_*.bin") # input .bin to eval validation loss on
     val_tokens: int = 10485760 if PROXY_CONTROL.val_tokens is None else PROXY_CONTROL.val_tokens # how many tokens of validation data? it's important to keep this fixed for consistent comparisons
     # batch sizes
-    val_batch_size: int = 4 * 64 * 1024 * 8
+    val_batch_size: int = (4 * 64 * 1024 * 8) if PROXY_CONTROL.val_batch_size is None else PROXY_CONTROL.val_batch_size
     # schedule
     num_scheduled_iterations: int = 1450 if PROXY_CONTROL.num_scheduled_iterations is None else PROXY_CONTROL.num_scheduled_iterations  # number of steps to complete lr and ws schedule
     num_extension_iterations: int = 40 if PROXY_CONTROL.num_extension_iterations is None else PROXY_CONTROL.num_extension_iterations  # number of steps to continue training at final lr and ws
@@ -1999,12 +2089,16 @@ def maybe_dump_stream_and_exit():
     payload = {
         "candidate_commit": PROXY_CONTROL.candidate_commit,
         "grad_accum_steps": grad_accum_steps,
+        "local_attn_backend": PROXY_CONTROL.local_attn_backend,
+        "local_compile_mode": PROXY_CONTROL.local_compile_mode,
+        "local_kernel_mode": PROXY_CONTROL.local_kernel_mode,
         "proxy_lane": PROXY_CONTROL.proxy_lane,
         "seed": PROXY_CONTROL.seed,
         "splits": {},
         "stage_batch_sizes": [stage.batch_size for stage in TRAINING_STAGES],
         "stage_train_max_seq_lens": [stage.train_max_seq_len for stage in TRAINING_STAGES],
         "upstream_commit": PROXY_CONTROL.upstream_commit,
+        "val_batch_size": args.val_batch_size,
         "world_size": world_size,
     }
 
@@ -2051,6 +2145,9 @@ class MetricsRecorder:
             "early_stop_after_checkpoint": PROXY_CONTROL.early_stop_after_checkpoint,
             "events": [],
             "grad_accum_steps": grad_accum_steps,
+            "local_attn_backend": PROXY_CONTROL.local_attn_backend,
+            "local_compile_mode": PROXY_CONTROL.local_compile_mode,
+            "local_kernel_mode": PROXY_CONTROL.local_kernel_mode,
             "metrics_format": 1,
             "num_extension_iterations": args.num_extension_iterations,
             "num_scheduled_iterations": args.num_scheduled_iterations,
@@ -2060,6 +2157,7 @@ class MetricsRecorder:
             "stage_train_max_seq_lens": [stage.train_max_seq_len for stage in TRAINING_STAGES],
             "status": "running",
             "upstream_commit": PROXY_CONTROL.upstream_commit,
+            "val_batch_size": args.val_batch_size,
             "val_loss_every": args.val_loss_every,
             "val_tokens": args.val_tokens,
             "world_size": world_size,
@@ -2172,11 +2270,15 @@ if any(
             {
                 "candidate_commit": PROXY_CONTROL.candidate_commit,
                 "early_stop_after_checkpoint": PROXY_CONTROL.early_stop_after_checkpoint,
+                "local_attn_backend": PROXY_CONTROL.local_attn_backend,
+                "local_compile_mode": PROXY_CONTROL.local_compile_mode,
+                "local_kernel_mode": PROXY_CONTROL.local_kernel_mode,
                 "metrics_path": PROXY_CONTROL.metrics_path,
                 "proxy_lane": PROXY_CONTROL.proxy_lane,
                 "seed": PROXY_CONTROL.seed,
                 "stream_dump_path": PROXY_CONTROL.stream_dump_path,
                 "upstream_commit": PROXY_CONTROL.upstream_commit,
+                "val_batch_size": args.val_batch_size,
             },
             sort_keys=True,
         ),
@@ -2204,7 +2306,10 @@ model.mlp_bank.data = model.mlp_bank.data.bfloat16()
 for param in model.parameters():
     dist.broadcast(param.detach(), 0)
 
-model: nn.Module = torch.compile(model, dynamic=False, fullgraph=True)
+if PROXY_CONTROL.local_compile_mode == EAGER_COMPILE_MODE:
+    print0("Autoresearch local compile mode: eager (torch.compile disabled)", console=True)
+else:
+    model = torch.compile(model, dynamic=False, fullgraph=True)
 training_manager = TrainingManager(model)
 
 
@@ -2220,7 +2325,11 @@ val_loader = distributed_data_generator(args.val_files, args.val_batch_size, -1,
 
 transition_steps = training_manager.get_transition_steps()
 # first and last pair of steps in each transition
-warmup_steps = sorted({0, 1 } | set(s + offset for s in transition_steps for offset in [-2, -1, 0, 1] if s + offset >= 0))
+warmup_steps = sorted(
+    step
+    for step in ({0, 1} | set(s + offset for s in transition_steps for offset in [-2, -1, 0, 1] if s + offset >= 0))
+    if step <= training_schedule.total_steps
+)
 print0(f"Sampling steps {warmup_steps} for warmup", console=True)
 for step in warmup_steps:
     training_manager.advance_schedule(step)

@@ -21,13 +21,22 @@ from speedrun_db import (
     utc_now,
 )
 from speedrun_loop import (
+    cleanup_worktree_branch,
+    default_lane_runner,
+    experiment_branch_name,
+    experiment_worktree_path,
     execute_once,
     executor_speedrun,
     init_speedrun_loop,
+    load_proposals,
+    materialize_experiment,
     plan_once,
     planner_due,
     recover_abandoned_planner_runs,
+    recover_abandoned_draft_experiments,
+    run_preflight_checks,
     run_until_idle,
+    ensure_clean_worktree,
     sync_worktree_overlay,
 )
 
@@ -121,6 +130,9 @@ class SpeedrunLoopTests(unittest.TestCase):
         subprocess.run(["git", "commit", "-m", "initial"], cwd=self.root, check=True, stdout=subprocess.DEVNULL)
         self.workspace = SpeedrunWorkspace.from_root(self.root)
         init_speedrun_db(self.workspace)
+        config = json.loads(self.workspace.config_path.read_text())
+        config["speedrun"]["dashboard_sync_enabled"] = False
+        self.workspace.config_path.write_text(json.dumps(config, indent=2, sort_keys=True) + "\n")
         self.proposal_file = self.root / "proposal.json"
         self.proposal_file.write_text(
             json.dumps(
@@ -135,6 +147,8 @@ class SpeedrunLoopTests(unittest.TestCase):
                             "expected_proxy_signature": "loss",
                             "priority": "high",
                             "changed_surfaces": ["schedule"],
+                            "target_files": ["speedrun/train_gpt.py"],
+                            "code_anchors": ["def build(model):"],
                             "edit_instructions": "Apply the provided patch.",
                             "materialization_patch": (
                                 "diff --git a/speedrun/train_gpt.py b/speedrun/train_gpt.py\n"
@@ -226,6 +240,281 @@ class SpeedrunLoopTests(unittest.TestCase):
         sync_worktree_overlay(self.workspace, target)
         self.assertTrue((target / "speedrun" / "train_gpt.py").exists())
         self.assertFalse((target / "speedrun" / "data" / "fineweb10B").exists())
+
+    def test_load_proposals_passes_configured_planner_timeout(self) -> None:
+        config = json.loads(self.workspace.config_path.read_text())
+        config["speedrun"]["planner_timeout_seconds"] = 123
+        self.workspace.config_path.write_text(json.dumps(config, indent=2, sort_keys=True) + "\n")
+
+        import speedrun_loop
+
+        captured: dict[str, object] = {}
+        original_runner = speedrun_loop.run_agent_json
+        speedrun_loop.run_agent_json = lambda prompt, **kwargs: captured.update(kwargs) or {
+            "summary": "timeout fixture",
+            "experiments": [],
+        }
+        try:
+            response = load_proposals(self.workspace, batch_size=2)
+        finally:
+            speedrun_loop.run_agent_json = original_runner
+
+        self.assertEqual(response["summary"], "timeout fixture")
+        self.assertEqual(captured["timeout_seconds"], 123)
+        self.assertEqual(captured["sandbox"], "read-only")
+
+    def test_materialize_experiment_passes_configured_timeout(self) -> None:
+        config = json.loads(self.workspace.config_path.read_text())
+        config["speedrun"]["materialization_timeout_seconds"] = 321
+        self.workspace.config_path.write_text(json.dumps(config, indent=2, sort_keys=True) + "\n")
+
+        import speedrun_loop
+
+        captured: dict[str, object] = {}
+        original_runner = speedrun_loop.run_agent_json
+
+        def fake_materializer(prompt, **kwargs):
+            captured.update(kwargs)
+            train_path = Path(kwargs["cwd"]) / "speedrun" / "train_gpt.py"
+            train_path.write_text(train_path.read_text() + "# materialized by test\n")
+            return {
+                "blocked_reason": None,
+                "changed_files": ["speedrun/train_gpt.py"],
+                "implementation_note": "fixture materialized",
+                "status": "applied",
+            }
+
+        speedrun_loop.run_agent_json = fake_materializer
+        branch_name = "speedrun/test-materialization-timeout"
+        worktree_path = self.workspace.worktrees_dir / "test-materialization-timeout"
+        artifact_dir = self.workspace.runs_dir / "materialization-timeout"
+        try:
+            with connect_workspace(self.workspace) as conn:
+                baseline_commit = get_speedrun_baseline(conn)["baseline_commit"]
+            ensure_clean_worktree(self.workspace, branch_name, worktree_path, baseline_commit)
+            response = materialize_experiment(
+                self.workspace,
+                {
+                    "code_anchors": ["def build(model):"],
+                    "description": "fixture materialization timeout",
+                    "edit_instructions": "Edit speedrun/train_gpt.py",
+                    "materialization_patch": None,
+                    "target_files": ["speedrun/train_gpt.py"],
+                },
+                worktree_path,
+                artifact_dir=artifact_dir,
+            )
+        finally:
+            speedrun_loop.run_agent_json = original_runner
+            cleanup_worktree_branch(self.workspace, branch_name, worktree_path)
+
+        self.assertEqual(response["implementation_note"], "fixture materialized")
+        self.assertEqual(captured["timeout_seconds"], 321)
+        self.assertEqual(captured["sandbox"], "danger-full-access")
+        self.assertTrue((artifact_dir / "materialization-response-01.json").exists())
+
+    def test_materialize_experiment_retries_after_no_diff(self) -> None:
+        import speedrun_loop
+
+        calls = {"count": 0}
+        original_runner = speedrun_loop.run_agent_json
+
+        def fake_materializer(prompt, **kwargs):
+            calls["count"] += 1
+            if calls["count"] == 2:
+                train_path = Path(kwargs["cwd"]) / "speedrun" / "train_gpt.py"
+                train_path.write_text(train_path.read_text() + "# retry succeeded\n")
+                return {
+                    "blocked_reason": None,
+                    "changed_files": ["speedrun/train_gpt.py"],
+                    "implementation_note": "retry materialized",
+                    "status": "applied",
+                }
+            return {
+                "blocked_reason": "first attempt found no safe concrete edit",
+                "changed_files": [],
+                "implementation_note": "first attempt made no edit",
+                "status": "blocked",
+            }
+
+        speedrun_loop.run_agent_json = fake_materializer
+        branch_name = "speedrun/test-materialization-retry"
+        worktree_path = self.workspace.worktrees_dir / "test-materialization-retry"
+        artifact_dir = self.workspace.runs_dir / "materialization-retry"
+        try:
+            with connect_workspace(self.workspace) as conn:
+                baseline_commit = get_speedrun_baseline(conn)["baseline_commit"]
+            ensure_clean_worktree(self.workspace, branch_name, worktree_path, baseline_commit)
+            response = materialize_experiment(
+                self.workspace,
+                {
+                    "code_anchors": ["def build(model):"],
+                    "description": "fixture materialization retry",
+                    "edit_instructions": "Edit speedrun/train_gpt.py",
+                    "materialization_patch": None,
+                    "target_files": ["speedrun/train_gpt.py"],
+                },
+                worktree_path,
+                artifact_dir=artifact_dir,
+            )
+        finally:
+            speedrun_loop.run_agent_json = original_runner
+            cleanup_worktree_branch(self.workspace, branch_name, worktree_path)
+
+        self.assertEqual(calls["count"], 2)
+        self.assertEqual(response["implementation_note"], "retry materialized")
+        self.assertTrue((artifact_dir / "materialization-response-01.json").exists())
+        self.assertTrue((artifact_dir / "materialization-response-02.json").exists())
+
+    def test_materialize_experiment_reports_blocked_reason_when_no_diff_persists(self) -> None:
+        import speedrun_loop
+
+        original_runner = speedrun_loop.run_agent_json
+
+        def fake_materializer(prompt, **kwargs):
+            return {
+                "blocked_reason": "could not identify an admissible edit under the requested anchors",
+                "changed_files": [],
+                "implementation_note": "no edit applied",
+                "status": "blocked",
+            }
+
+        speedrun_loop.run_agent_json = fake_materializer
+        branch_name = "speedrun/test-materialization-blocked"
+        worktree_path = self.workspace.worktrees_dir / "test-materialization-blocked"
+        artifact_dir = self.workspace.runs_dir / "materialization-blocked"
+        try:
+            with connect_workspace(self.workspace) as conn:
+                baseline_commit = get_speedrun_baseline(conn)["baseline_commit"]
+            ensure_clean_worktree(self.workspace, branch_name, worktree_path, baseline_commit)
+            with self.assertRaisesRegex(RuntimeError, "could not identify an admissible edit"):
+                materialize_experiment(
+                    self.workspace,
+                    {
+                        "code_anchors": ["def build(model):"],
+                        "description": "fixture blocked materialization",
+                        "edit_instructions": "Edit speedrun/train_gpt.py",
+                        "materialization_patch": None,
+                        "target_files": ["speedrun/train_gpt.py"],
+                    },
+                    worktree_path,
+                    artifact_dir=artifact_dir,
+                )
+        finally:
+            speedrun_loop.run_agent_json = original_runner
+            cleanup_worktree_branch(self.workspace, branch_name, worktree_path)
+
+        self.assertTrue((artifact_dir / "materialization-response-01.json").exists())
+        self.assertTrue((artifact_dir / "materialization-response-02.json").exists())
+
+    def test_plan_once_triggers_dashboard_sync_at_start_and_finish(self) -> None:
+        import speedrun_loop
+
+        reasons: list[str] = []
+        original_sync = speedrun_loop.trigger_dashboard_sync
+        speedrun_loop.trigger_dashboard_sync = lambda workspace, reason: reasons.append(reason)
+        try:
+            queued = plan_once(self.workspace, batch_size=1, proposal_file=self.proposal_file)
+        finally:
+            speedrun_loop.trigger_dashboard_sync = original_sync
+
+        self.assertEqual(queued, 1)
+        self.assertEqual(
+            reasons,
+            [
+                "speedrun-planner-run-1-running",
+                "speedrun-planner-run-1-completed",
+            ],
+        )
+
+    def test_run_preflight_checks_uses_single_stream_dump_batch(self) -> None:
+        import speedrun_loop
+
+        captured: dict[str, object] = {}
+        original_run = speedrun_loop.subprocess.run
+
+        def fake_run(cmd, **kwargs):
+            captured["cmd"] = cmd
+            return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+
+        speedrun_loop.subprocess.run = fake_run
+        try:
+            result = run_preflight_checks(
+                self.workspace,
+                {
+                    "baseline_commit": "base123",
+                    "candidate_class": "systems",
+                    "changed_surfaces_json": json.dumps(["systems"]),
+                    "commit_hash": "cand123",
+                },
+            )
+        finally:
+            speedrun_loop.subprocess.run = original_run
+
+        self.assertEqual(result["status"], "pass")
+        cmd = captured["cmd"]
+        self.assertIn("--dump-batches", cmd)
+        dump_index = cmd.index("--dump-batches")
+        self.assertEqual(cmd[dump_index + 1], "1")
+
+    def test_default_lane_runner_launches_torchrun_with_current_lane_env(self) -> None:
+        import speedrun_loop
+
+        captured: dict[str, object] = {}
+        original_run = speedrun_loop.subprocess.run
+
+        def fake_run(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["cwd"] = kwargs["cwd"]
+            captured["env"] = kwargs["env"]
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        speedrun_loop.subprocess.run = fake_run
+        lane_name = "gb10_smoke"
+        metrics_path = self.workspace.runs_dir / "lane-metrics.json"
+        log_path = self.workspace.runs_dir / "lane.log"
+        try:
+            result = default_lane_runner(
+                workspace=self.workspace,
+                baseline_commit="base123",
+                lane_name=lane_name,
+                log_path=str(log_path),
+                metrics_path=str(metrics_path),
+                target_commit="cand123",
+                target_role="candidate",
+                worktree_path=str(self.root),
+            )
+        finally:
+            speedrun_loop.subprocess.run = original_run
+
+        self.assertEqual(result["returncode"], 0)
+        self.assertEqual(captured["cmd"][:2], ["torchrun", "--standalone"])
+        self.assertEqual(captured["cwd"], self.root)
+        self.assertEqual(captured["env"]["OPTISEARCH_CANDIDATE_COMMIT"], "cand123")
+        self.assertEqual(captured["env"]["OPTISEARCH_UPSTREAM_COMMIT"], "base123")
+        self.assertEqual(captured["env"]["OPTISEARCH_METRICS_PATH"], str(metrics_path))
+
+    def test_execute_once_triggers_dashboard_sync_for_candidate_lane(self) -> None:
+        plan_once(self.workspace, batch_size=1, proposal_file=self.proposal_file)
+
+        import speedrun_loop
+
+        reasons: list[str] = []
+        original_sync = speedrun_loop.trigger_dashboard_sync
+        speedrun_loop.trigger_dashboard_sync = lambda workspace, reason: reasons.append(reason)
+        try:
+            action = execute_once(self.workspace, lane_runner=self.fake_lane_runner)
+        finally:
+            speedrun_loop.trigger_dashboard_sync = original_sync
+
+        self.assertEqual(action, "ran-candidate-gb10_smoke")
+        self.assertEqual(
+            reasons,
+            [
+                "speedrun-candidate-1-gb10_smoke-running",
+                "speedrun-candidate-1-gb10_smoke-finished",
+            ],
+        )
 
     def test_pipeline_promotes_candidate_to_ready_for_h100_validation(self) -> None:
         plan_once(self.workspace, batch_size=1, proposal_file=self.proposal_file)
@@ -399,6 +688,69 @@ class SpeedrunLoopTests(unittest.TestCase):
             self.assertEqual(row["status"], "failed")
             payload = json.loads(row["response_json"])
             self.assertIn("abandoned", payload["error"])
+
+    def test_execute_once_recovers_abandoned_draft_experiment(self) -> None:
+        with connect_workspace(self.workspace) as conn:
+            baseline_commit = get_speedrun_baseline(conn)["baseline_commit"]
+            cursor = conn.execute(
+                """
+                INSERT INTO speedrun_experiments (
+                    planner_run_id, slug, description, hypothesis, candidate_class, expected_proxy_signature,
+                    priority, changed_surfaces_json, baseline_commit, planner_notes, lane_sequence_json, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?)
+                """,
+                (
+                    None,
+                    "abandoned-draft-fixture",
+                    "fixture draft recovery",
+                    "recover interrupted materialization work",
+                    "systems",
+                    "runtime",
+                    "high",
+                    json.dumps(["systems"]),
+                    baseline_commit,
+                    "recover abandoned drafts",
+                    json.dumps(["gb10_smoke", "gb10_proxy_short"]),
+                    utc_now(),
+                ),
+            )
+            experiment_id = int(cursor.lastrowid)
+            conn.commit()
+
+        branch_name = experiment_branch_name(experiment_id, "abandoned-draft-fixture")
+        worktree_path = experiment_worktree_path(
+            self.workspace,
+            experiment_id,
+            "abandoned-draft-fixture",
+        )
+        ensure_clean_worktree(self.workspace, branch_name, worktree_path, baseline_commit)
+
+        action = execute_once(
+            self.workspace,
+            lane_runner=lambda **_: self.fail("lane runner should not be called for draft recovery"),
+        )
+
+        self.assertEqual(action, "recovered-draft")
+        with connect_workspace(self.workspace) as conn:
+            experiment = conn.execute(
+                "SELECT * FROM speedrun_experiments WHERE id = ?",
+                (experiment_id,),
+            ).fetchone()
+            self.assertEqual(experiment["status"], "backlog")
+            self.assertIn("abandoned draft", experiment["decision_reason"])
+
+        self.assertFalse(worktree_path.exists())
+        branches = subprocess.check_output(
+            ["git", "branch", "--list", branch_name],
+            cwd=self.root,
+            text=True,
+        ).strip()
+        self.assertEqual(branches, "")
+
+        recovered = recover_abandoned_draft_experiments(self.workspace)
+        self.assertEqual(recovered, 0)
+        trace_lines = (self.experiment_artifact_dir(experiment_id) / "trace.jsonl").read_text().splitlines()
+        self.assertTrue(any("draft-recovered" in line for line in trace_lines))
 
     def test_init_speedrun_loop_force_sets_requested_baseline(self) -> None:
         with connect_workspace(self.workspace) as conn:

@@ -110,10 +110,22 @@ def _run_with_hard_timeout(
 # JSON runners (structured output for final proposals)
 # ---------------------------------------------------------------------------
 
-def run_claude_json(prompt: str, *, cwd: Path, schema: dict, model: str | None = None) -> dict:
+def run_claude_json(
+    prompt: str,
+    *,
+    cwd: Path,
+    schema: dict,
+    model: str | None = None,
+    timeout_seconds: int | None = None,
+) -> dict:
     cmd = _claude_base_cmd(model)
     cmd += ["--output-format", "json", "--json-schema", json.dumps(schema)]
-    result = _run_with_hard_timeout(cmd, cwd=cwd, input=prompt, timeout=_claude_timeout_seconds())
+    result = _run_with_hard_timeout(
+        cmd,
+        cwd=cwd,
+        input=prompt,
+        timeout=timeout_seconds or _claude_timeout_seconds(),
+    )
     payload = json.loads(result.stdout)
     if isinstance(payload, dict):
         structured = payload.get("structured_output")
@@ -131,6 +143,7 @@ def run_codex_json(
     schema: dict,
     model: str | None = None,
     sandbox: str = "read-only",
+    timeout_seconds: int | None = None,
 ) -> dict:
     with tempfile.NamedTemporaryFile(mode="w", suffix=".json", prefix="codex_schema_", delete=False) as sf:
         sf.write(json.dumps(schema))
@@ -141,13 +154,23 @@ def run_codex_json(
         cmd = [
             "codex", "exec",
             "-c", 'approval_policy="never"',
-            "--sandbox", sandbox,
+            "--disable", "use_linux_sandbox_bwrap",
+            "--skip-git-repo-check",
             "--output-schema", schema_path,
             "-o", output_path,
         ]
+        if sandbox == "danger-full-access":
+            cmd.append("--dangerously-bypass-approvals-and-sandbox")
+        else:
+            cmd += ["--sandbox", sandbox]
         if model:
             cmd += ["--model", model]
-        _run_with_hard_timeout(cmd, cwd=cwd, input=prompt, timeout=_council_timeout_seconds())
+        _run_with_hard_timeout(
+            cmd,
+            cwd=cwd,
+            input=prompt,
+            timeout=timeout_seconds or _council_timeout_seconds(),
+        )
         return json.loads(Path(output_path).read_text())
     finally:
         for p in (schema_path, output_path):
@@ -165,12 +188,26 @@ def run_agent_json(
     backend: str | None = None,
     model: str | None = None,
     sandbox: str = "read-only",
+    timeout_seconds: int | None = None,
 ) -> dict:
     selected = (backend or os.getenv("AGENT_BACKEND") or "claude").strip().lower()
     if selected == "codex":
-        return run_codex_json(prompt, cwd=cwd, schema=schema, model=model, sandbox=sandbox)
+        return run_codex_json(
+            prompt,
+            cwd=cwd,
+            schema=schema,
+            model=model,
+            sandbox=sandbox,
+            timeout_seconds=timeout_seconds,
+        )
     if selected == "claude":
-        return run_claude_json(prompt, cwd=cwd, schema=schema, model=model)
+        return run_claude_json(
+            prompt,
+            cwd=cwd,
+            schema=schema,
+            model=model,
+            timeout_seconds=timeout_seconds,
+        )
     if selected == "gemini":
         return _run_gemini_json(prompt, cwd=cwd, schema=schema)
     raise ValueError(f"unknown agent backend: {selected}")
@@ -239,6 +276,8 @@ def _run_codex_text(prompt: str, *, cwd: Path) -> str:
     try:
         cmd = [
             "codex", "exec",
+            "--disable", "use_linux_sandbox_bwrap",
+            "--skip-git-repo-check",
             "--sandbox", "read-only",
             "--dangerously-bypass-approvals-and-sandbox",
             "-o", output_path,

@@ -1,0 +1,21 @@
+name: a100_val
+hardware: a100
+kind: validation
+candidate_classes:
+  - ml
+  - hybrid
+  - systems
+expected_proxy_signature: both
+description: >-
+  Full-fidelity 2xA100 validation lane for pre-submission gating.
+  Matches upstream speedrun schedule (1450+40 steps) with A100-safe settings:
+  SDPA attention (no Flash Attention 3), eager kernels (no FP8 Triton ops),
+  torch.compile enabled for fidelity. Requires DISABLE_FP8=1 in environment.
+  Per-GPU batch size identical to 8xH100 (grad_accum_steps=4 compensates).
+launcher:
+  nproc_per_node: 2
+  torchrun_args:
+    - --standalone
+overrides:
+  local_attn_backend: sdpa
+  local_kernel_mode: eager

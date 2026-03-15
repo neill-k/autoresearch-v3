@@ -27,6 +27,7 @@ from speedrun_db import (
     utc_now,
 )
 from speedrun_metrics import inspect_metrics_file, metrics_are_successful
+from speedrun_lane import build_torchrun_command, lane_overrides_to_env, load_lane
 
 try:
     from agent_cli import planner_model, run_agent_json
@@ -57,6 +58,16 @@ PLANNER_SCHEMA = {
                         "type": "array",
                         "items": {"type": "string", "enum": ["optimizer", "schedule", "architecture", "kernels", "systems"]},
                     },
+                    "target_files": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 1,
+                    },
+                    "code_anchors": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 1,
+                    },
                     "edit_instructions": {"type": "string"},
                     "materialization_patch": {"type": ["string", "null"]},
                 },
@@ -68,6 +79,8 @@ PLANNER_SCHEMA = {
                     "expected_proxy_signature",
                     "priority",
                     "changed_surfaces",
+                    "target_files",
+                    "code_anchors",
                     "edit_instructions",
                     "materialization_patch",
                 ],
@@ -82,9 +95,15 @@ PLANNER_SCHEMA = {
 MATERIALIZE_SCHEMA = {
     "type": "object",
     "properties": {
+        "status": {"type": "string", "enum": ["applied", "blocked"]},
         "implementation_note": {"type": "string"},
+        "changed_files": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
+        "blocked_reason": {"type": ["string", "null"]},
     },
-    "required": ["implementation_note"],
+    "required": ["status", "implementation_note", "changed_files", "blocked_reason"],
     "additionalProperties": False,
 }
 
@@ -104,6 +123,52 @@ def speedrun_agent_model(workspace: SpeedrunWorkspace) -> str | None:
     if planner_model is not None:
         return planner_model()
     return None
+
+
+def speedrun_agent_sandbox(workspace: SpeedrunWorkspace, default: str) -> str:
+    backend = speedrun_agent_backend(workspace).strip().lower()
+    if backend == "codex" and default == "workspace-write":
+        return "danger-full-access"
+    return default
+
+
+def planner_timeout_seconds(workspace: SpeedrunWorkspace) -> int:
+    return max(1, int(get_speedrun_config(workspace).get("planner_timeout_seconds", 1800)))
+
+
+def materialization_timeout_seconds(workspace: SpeedrunWorkspace) -> int:
+    return max(1, int(get_speedrun_config(workspace).get("materialization_timeout_seconds", 900)))
+
+
+def materialization_max_attempts(workspace: SpeedrunWorkspace) -> int:
+    return max(1, int(get_speedrun_config(workspace).get("materialization_max_attempts", 2)))
+
+
+def dashboard_root(workspace: SpeedrunWorkspace) -> Path | None:
+    configured = get_speedrun_config(workspace).get("dashboard_root")
+    if not configured:
+        return None
+    raw = Path(str(configured)).expanduser()
+    if raw.is_absolute():
+        return raw.resolve()
+    return (workspace.root / raw).resolve()
+
+
+def trigger_dashboard_sync(workspace: SpeedrunWorkspace, reason: str) -> None:
+    config = get_speedrun_config(workspace)
+    if not bool(config.get("dashboard_sync_enabled", True)):
+        return
+    env = os.environ.copy()
+    target = dashboard_root(workspace)
+    if target is not None:
+        env["AUTORESEARCH_DASHBOARD_ROOT"] = str(target)
+    subprocess.Popen(
+        ["python", "scripts/dashboard_sync.py", "--reason", reason],
+        cwd=workspace.root,
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
 
 
 def prompt_snapshot(workspace: SpeedrunWorkspace) -> dict[str, object]:
@@ -251,6 +316,18 @@ def slugify(value: str) -> str:
     return cleaned[:40] or "speedrun-experiment"
 
 
+def experiment_branch_name(experiment_id: int, slug: str) -> str:
+    return f"speedrun/exp-{experiment_id:04d}-{slugify(slug)}"
+
+
+def experiment_worktree_path(
+    workspace: SpeedrunWorkspace,
+    experiment_id: int,
+    slug: str,
+) -> Path:
+    return workspace.worktrees_dir / f"speedrun-exp-{experiment_id:04d}-{slugify(slug)}"
+
+
 def build_planner_prompt(workspace: SpeedrunWorkspace, *, batch_size: int, baseline_commit: str) -> str:
     template = (workspace.prompts_dir / "planner_speedrun.md").read_text().rstrip()
     with connect_workspace(workspace) as conn:
@@ -273,9 +350,31 @@ def build_planner_prompt(workspace: SpeedrunWorkspace, *, batch_size: int, basel
     return "\n".join(lines) + "\n"
 
 
-def build_materialize_prompt(workspace: SpeedrunWorkspace, spec: dict) -> str:
+def build_materialize_prompt(
+    workspace: SpeedrunWorkspace,
+    spec: dict,
+    *,
+    attempt_index: int = 1,
+    previous_response: dict | None = None,
+) -> str:
     template = (workspace.prompts_dir / "materialize_speedrun.md").read_text().rstrip()
-    return f"{template}\n\nExperiment spec:\n{json.dumps(spec, indent=2, sort_keys=True)}\n"
+    prompt = (
+        f"{template}\n\n"
+        "Materialization requirements:\n"
+        "- Inspect the worktree and make a concrete admissible edit under `speedrun/`.\n"
+        "- Do not stop at a high-level plan; either apply a real edit or return `status: blocked` with a precise `blocked_reason`.\n"
+        "- `changed_files` must list the `speedrun/` files you actually edited.\n"
+        "- Treat `target_files` and `code_anchors` as the minimum grounding for this attempt.\n\n"
+        f"Materialization attempt: {attempt_index}\n\n"
+        f"Experiment spec:\n{json.dumps(spec, indent=2, sort_keys=True)}\n"
+    )
+    if previous_response is not None:
+        prompt += (
+            "\nPrevious materialization attempt produced no usable `speedrun/` diff.\n"
+            "Either make the concrete edit now or explain exactly why it is blocked.\n\n"
+            f"Previous response:\n{json.dumps(previous_response, indent=2, sort_keys=True)}\n"
+        )
+    return prompt
 
 
 def proposal_file_from_config(workspace: SpeedrunWorkspace, explicit: str | Path | None) -> Path | None:
@@ -302,7 +401,8 @@ def load_proposals(workspace: SpeedrunWorkspace, *, batch_size: int, proposal_fi
         schema=PLANNER_SCHEMA,
         backend=speedrun_agent_backend(workspace),
         model=speedrun_agent_model(workspace),
-        sandbox="read-only",
+        sandbox=speedrun_agent_sandbox(workspace, "read-only"),
+        timeout_seconds=planner_timeout_seconds(workspace),
     )
 
 
@@ -450,23 +550,67 @@ def apply_materialization_patch(worktree_path: Path, patch_text: str) -> str:
     return "Applied proposal-provided materialization patch."
 
 
-def materialize_experiment(workspace: SpeedrunWorkspace, spec: dict, worktree_path: Path) -> str:
+def materialize_experiment(
+    workspace: SpeedrunWorkspace,
+    spec: dict,
+    worktree_path: Path,
+    *,
+    artifact_dir: Path | None = None,
+) -> dict:
     if spec.get("materialization_patch"):
-        return apply_materialization_patch(worktree_path, spec["materialization_patch"])
+        note = apply_materialization_patch(worktree_path, spec["materialization_patch"])
+        response = {
+            "status": "applied",
+            "implementation_note": note,
+            "changed_files": sorted(
+                subprocess.check_output(
+                    ["git", "diff", "--name-only", "--", "speedrun"],
+                    cwd=worktree_path,
+                    text=True,
+                ).splitlines()
+            ),
+            "blocked_reason": None,
+        }
+        if artifact_dir is not None:
+            write_json(artifact_dir / "materialization-response-01.json", response)
+        return response
     if run_agent_json is None:
         raise RuntimeError("No materialization patch provided and agent_cli is unavailable")
-    response = run_agent_json(
-        build_materialize_prompt(workspace, spec),
-        cwd=worktree_path,
-        schema=MATERIALIZE_SCHEMA,
-        backend=speedrun_agent_backend(workspace),
-        model=speedrun_agent_model(workspace),
-        sandbox="workspace-write",
-    )
-    restore_non_speedrun_changes(worktree_path)
-    if not speedrun_diff_exists(worktree_path):
-        raise RuntimeError("materialization produced no speedrun diff")
-    return response["implementation_note"]
+    previous_response = None
+    failure_reasons: list[str] = []
+    for attempt_index in range(1, materialization_max_attempts(workspace) + 1):
+        response = run_agent_json(
+            build_materialize_prompt(
+                workspace,
+                spec,
+                attempt_index=attempt_index,
+                previous_response=previous_response,
+            ),
+            cwd=worktree_path,
+            schema=MATERIALIZE_SCHEMA,
+            backend=speedrun_agent_backend(workspace),
+            model=speedrun_agent_model(workspace),
+            sandbox=speedrun_agent_sandbox(workspace, "workspace-write"),
+            timeout_seconds=materialization_timeout_seconds(workspace),
+        )
+        if artifact_dir is not None:
+            write_json(artifact_dir / f"materialization-response-{attempt_index:02d}.json", response)
+        restore_non_speedrun_changes(worktree_path)
+        if speedrun_diff_exists(worktree_path):
+            return response
+        changed_files = response.get("changed_files") or []
+        blocked_reason = response.get("blocked_reason")
+        if response.get("status") == "blocked":
+            failure_reasons.append(blocked_reason or "agent reported blocked without a precise reason")
+        elif changed_files:
+            failure_reasons.append(
+                "agent reported edited files but produced no surviving speedrun diff"
+            )
+        else:
+            failure_reasons.append("agent returned no changed_files and produced no speedrun diff")
+        previous_response = response
+    joined = "; ".join(failure_reasons) if failure_reasons else "materialization produced no speedrun diff"
+    raise RuntimeError(joined)
 
 
 def commit_materialized_worktree(worktree_path: Path, description: str) -> str:
@@ -556,6 +700,8 @@ def run_preflight_checks(workspace: SpeedrunWorkspace, experiment: dict, *, pref
                 experiment["baseline_commit"],
                 "--candidate-ref",
                 experiment["commit_hash"],
+                "--dump-batches",
+                "1",
             ],
             cwd=workspace.root,
             check=False,
@@ -604,6 +750,52 @@ def recover_abandoned_planner_runs(workspace: SpeedrunWorkspace) -> int:
         return len(rows)
 
 
+def recover_abandoned_draft_experiments(workspace: SpeedrunWorkspace) -> int:
+    cleanup_targets: list[tuple[str, Path]] = []
+    recovered_at = utc_now()
+    reason = "abandoned draft recovered after interrupted materialization"
+    with connect_workspace(workspace) as conn:
+        rows = conn.execute(
+            """
+            SELECT id, slug, branch_name, worktree_path
+            FROM speedrun_experiments
+            WHERE status = 'draft'
+            ORDER BY id
+            """
+        ).fetchall()
+        if not rows:
+            return 0
+        for row in rows:
+            branch_name = row["branch_name"] or experiment_branch_name(row["id"], row["slug"])
+            worktree_path = (
+                Path(row["worktree_path"])
+                if row["worktree_path"]
+                else experiment_worktree_path(workspace, row["id"], row["slug"])
+            )
+            conn.execute(
+                """
+                UPDATE speedrun_experiments
+                SET status = 'backlog', finished_at = ?, decision_reason = ?, current_lane = NULL
+                WHERE id = ?
+                """,
+                (recovered_at, reason, row["id"]),
+            )
+            append_experiment_trace(
+                workspace,
+                row["id"],
+                "draft-recovered",
+                branch_name=branch_name,
+                worktree_path=str(worktree_path),
+                reason=reason,
+            )
+            refresh_experiment_artifacts(conn, workspace, row["id"])
+            cleanup_targets.append((branch_name, worktree_path))
+        conn.commit()
+    for branch_name, worktree_path in cleanup_targets:
+        cleanup_worktree_branch(workspace, branch_name, worktree_path)
+    return len(cleanup_targets)
+
+
 def plan_once(
     workspace: SpeedrunWorkspace,
     *,
@@ -616,7 +808,10 @@ def plan_once(
 ) -> int:
     init_speedrun_db(workspace)
     recover_abandoned_planner_runs(workspace)
+    recovered_drafts = recover_abandoned_draft_experiments(workspace)
     config = get_speedrun_config(workspace)
+    if recovered_drafts:
+        trigger_dashboard_sync(workspace, "speedrun-recovered-draft")
     desired_batch = batch_size or int(config.get("planner_batch_size", 2))
     with connect_workspace(workspace) as conn:
         mark_stale_experiments(conn, workspace)
@@ -655,6 +850,7 @@ def plan_once(
         batch_size=desired_batch,
         trigger_reason=trigger_reason,
     )
+    trigger_dashboard_sync(workspace, f"speedrun-planner-run-{planner_run_id}-running")
 
     try:
         response = load_proposals(workspace, batch_size=desired_batch, proposal_file=proposal_file)
@@ -685,6 +881,7 @@ def plan_once(
             {"error": str(exc)},
         )
         append_planner_trace(workspace, planner_run_id, "planner-failed", error=str(exc))
+        trigger_dashboard_sync(workspace, f"speedrun-planner-run-{planner_run_id}-failed")
         raise
     queued = 0
     failures = []
@@ -727,6 +924,7 @@ def plan_once(
                 {
                     "baseline_commit": baseline["baseline_commit"],
                     "candidate_class": spec["candidate_class"],
+                    "code_anchors": spec["code_anchors"],
                     "contract": guidance_contract_snapshot(workspace),
                     "expected_proxy_signature": spec["expected_proxy_signature"],
                     "experiment_id": experiment_id,
@@ -736,6 +934,7 @@ def plan_once(
                     "planner_run_id": planner_run_id,
                     "prompts": prompt_snapshot(workspace),
                     "spec": spec,
+                    "target_files": spec["target_files"],
                 },
             )
             append_experiment_trace(
@@ -750,12 +949,29 @@ def plan_once(
             )
             refresh_experiment_artifacts(conn, workspace, experiment_id)
 
-        branch_name = f"speedrun/exp-{experiment_id:04d}-{slugify(spec['slug'])}"
-        worktree_path = workspace.worktrees_dir / f"speedrun-exp-{experiment_id:04d}-{slugify(spec['slug'])}"
+        branch_name = experiment_branch_name(experiment_id, spec["slug"])
+        worktree_path = experiment_worktree_path(workspace, experiment_id, spec["slug"])
         try:
+            with connect_workspace(workspace) as conn:
+                conn.execute(
+                    """
+                    UPDATE speedrun_experiments
+                    SET branch_name = ?, worktree_path = ?
+                    WHERE id = ?
+                    """,
+                    (branch_name, str(worktree_path), experiment_id),
+                )
+                refresh_experiment_artifacts(conn, workspace, experiment_id)
+                conn.commit()
             append_experiment_trace(workspace, experiment_id, "materialization-start", branch_name=branch_name)
             ensure_clean_worktree(workspace, branch_name, worktree_path, baseline["baseline_commit"])
-            implementation_note = materialize_experiment(workspace, spec, worktree_path)
+            materialization = materialize_experiment(
+                workspace,
+                spec,
+                worktree_path,
+                artifact_dir=experiment_artifact_dir(workspace, experiment_id),
+            )
+            implementation_note = materialization["implementation_note"]
             commit_hash = commit_materialized_worktree(worktree_path, spec["description"])
             diff_text = subprocess.check_output(
                 ["git", "diff", baseline["baseline_commit"], commit_hash, "--", "speedrun"],
@@ -768,7 +984,9 @@ def plan_once(
                 {
                     "branch_name": branch_name,
                     "candidate_commit": commit_hash,
+                    "changed_files": materialization.get("changed_files", []),
                     "implementation_note": implementation_note,
+                    "materialization_status": materialization.get("status"),
                     "worktree_path": str(worktree_path),
                 },
             )
@@ -869,6 +1087,7 @@ def plan_once(
             failures.append({"experiment_id": experiment_id, "error": str(exc)})
             cleanup_worktree_branch(workspace, branch_name, worktree_path)
 
+    planner_status = "completed" if queued or not failures else "failed"
     with connect_workspace(workspace) as conn:
         conn.execute(
             """
@@ -877,7 +1096,7 @@ def plan_once(
             WHERE id = ?
             """,
             (
-                "completed" if queued or not failures else "failed",
+                planner_status,
                 response.get("summary", ""),
                 json.dumps({**response, "failures": failures}, sort_keys=True),
                 planner_run_id,
@@ -885,6 +1104,7 @@ def plan_once(
         )
         append_planner_trace(workspace, planner_run_id, "planner-finished", queued=queued, failure_count=len(failures))
         conn.commit()
+    trigger_dashboard_sync(workspace, f"speedrun-planner-run-{planner_run_id}-{planner_status}")
     return queued
 
 
@@ -1116,24 +1336,42 @@ def default_lane_runner(**job):
     baseline_commit = job["baseline_commit"]
     worktree_path = Path(job["worktree_path"])
     runner_script = str(config.get("runner_script", "scripts/run_speedrun_lane.py"))
+    use_direct_torchrun = runner_script == "scripts/run_speedrun_lane.py"
     if job["target_role"] == "baseline":
         ensure_clean_worktree(workspace, f"speedrun/baseline-{baseline_commit}-{lane_name}", worktree_path, target_commit)
+    if use_direct_torchrun:
+        lane = load_lane(lane_name)
+        command = build_torchrun_command(lane)
+        env = {
+            **os.environ,
+            **lane_overrides_to_env(
+                lane,
+                candidate_commit=target_commit,
+                upstream_commit=baseline_commit,
+                metrics_path=str(metrics_path),
+            ),
+        }
+    else:
+        runner_path = Path(runner_script)
+        if not runner_path.is_absolute():
+            runner_path = (workspace.root / runner_path).resolve()
+        command = [
+            "uv",
+            "run",
+            "python",
+            str(runner_path),
+            lane_name,
+            "--candidate-commit",
+            target_commit,
+            "--upstream-commit",
+            baseline_commit,
+            "--metrics-path",
+            str(metrics_path),
+        ]
+        env = dict(os.environ)
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [
-        "uv",
-        "run",
-        "python",
-        runner_script,
-        lane_name,
-        "--candidate-commit",
-        target_commit,
-        "--upstream-commit",
-        baseline_commit,
-        "--metrics-path",
-        str(metrics_path),
-    ]
     with log_path.open("w") as handle:
-        proc = subprocess.run(cmd, cwd=worktree_path if job["target_role"] == "baseline" else Path(job["worktree_path"]), stdout=handle, stderr=subprocess.STDOUT, check=False)
+        proc = subprocess.run(command, cwd=worktree_path, env=env, stdout=handle, stderr=subprocess.STDOUT, check=False)
     if not metrics_path.exists():
         summary = {"status": "missing_metrics", "last_val_loss": None}
     else:
@@ -1443,11 +1681,16 @@ def claim_next_job(conn, workspace: SpeedrunWorkspace):
 def execute_once(workspace: SpeedrunWorkspace, *, lane_runner=None) -> str | None:
     init_speedrun_db(workspace)
     recover_abandoned_planner_runs(workspace)
+    recovered_drafts = recover_abandoned_draft_experiments(workspace)
     config = get_speedrun_config(workspace)
+    if recovered_drafts:
+        trigger_dashboard_sync(workspace, "speedrun-recovered-draft")
+        return "recovered-draft"
     runner = lane_runner or default_lane_runner
     with connect_workspace(workspace) as conn:
         if mark_stale_experiments(conn, workspace):
             conn.commit()
+            trigger_dashboard_sync(workspace, "speedrun-stale")
             return "stale"
         for experiment in conn.execute("SELECT id FROM speedrun_experiments WHERE status IN ('queued', 'running')").fetchall():
             ensure_experiment_followup(conn, experiment["id"])
@@ -1463,6 +1706,10 @@ def execute_once(workspace: SpeedrunWorkspace, *, lane_runner=None) -> str | Non
         ).fetchone()
         if running_experiment is not None and recover_running_experiment_run(conn, running_experiment, workspace=workspace, config=config):
             conn.commit()
+            trigger_dashboard_sync(
+                workspace,
+                f"speedrun-recovered-experiment-{running_experiment['experiment_id']}-{running_experiment['lane_name']}",
+            )
             return "recovered-experiment"
         running_baseline = conn.execute(
             """
@@ -1474,6 +1721,10 @@ def execute_once(workspace: SpeedrunWorkspace, *, lane_runner=None) -> str | Non
         ).fetchone()
         if running_baseline is not None and recover_running_baseline_run(conn, running_baseline, config=config):
             conn.commit()
+            trigger_dashboard_sync(
+                workspace,
+                f"speedrun-recovered-baseline-{running_baseline['baseline_commit']}-{running_baseline['lane_name']}",
+            )
             return "recovered-baseline"
         job = claim_next_job(conn, workspace)
         if job is None:
@@ -1490,6 +1741,16 @@ def execute_once(workspace: SpeedrunWorkspace, *, lane_runner=None) -> str | Non
             )
             refresh_experiment_artifacts(conn, workspace, job["experiment_id"])
         conn.commit()
+    if job["target_role"] == "candidate":
+        trigger_dashboard_sync(
+            workspace,
+            f"speedrun-candidate-{job['experiment_id']}-{job['lane_name']}-running",
+        )
+    else:
+        trigger_dashboard_sync(
+            workspace,
+            f"speedrun-baseline-{job['baseline_commit']}-{job['lane_name']}-running",
+        )
 
     try:
         result = runner(workspace=workspace, **job)
@@ -1542,6 +1803,16 @@ def execute_once(workspace: SpeedrunWorkspace, *, lane_runner=None) -> str | Non
             ).fetchone()
             finalize_experiment_run(conn, row, summary=summary, returncode=result["returncode"], workspace=workspace, config=config)
         conn.commit()
+    if job["target_role"] == "candidate":
+        trigger_dashboard_sync(
+            workspace,
+            f"speedrun-candidate-{job['experiment_id']}-{job['lane_name']}-finished",
+        )
+    else:
+        trigger_dashboard_sync(
+            workspace,
+            f"speedrun-baseline-{job['baseline_commit']}-{job['lane_name']}-finished",
+        )
     return f"ran-{job['target_role']}-{job['lane_name']}"
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 from contextlib import contextmanager
@@ -22,14 +23,31 @@ def temporary_worktree(ref: str):
         subprocess.run(["git", "worktree", "remove", "--force", tempdir], cwd=ROOT, check=False)
 
 
+def prepare_stream_dump_data_path(worktree: Path) -> Path:
+    data_root = worktree / "speedrun" / "data" / "fineweb10B"
+    source_root = ROOT / "speedrun" / "data" / "fineweb10B"
+    data_root.mkdir(parents=True, exist_ok=True)
+    if source_root.exists() and not any(data_root.glob("*.bin")):
+        for source_file in source_root.glob("*.bin"):
+            shutil.copy2(source_file, data_root / source_file.name)
+    train_shards = sorted(data_root.glob("fineweb_train_*.bin"))
+    if len(train_shards) == 1:
+        duplicate = data_root / "fineweb_train_999999.bin"
+        if not duplicate.exists():
+            shutil.copy2(train_shards[0], duplicate)
+    return worktree / "speedrun"
+
+
 def run_stream_dump(ref: str, lane_name: str, dump_path: Path, dump_batches: int, preview_tokens: int) -> dict:
     lane = load_lane(lane_name)
     with temporary_worktree(ref) as worktree:
+        data_path = prepare_stream_dump_data_path(worktree)
         env = lane_overrides_to_env(
             lane,
             candidate_commit=ref,
             stream_dump_path=str(dump_path),
         )
+        env["DATA_PATH"] = str(data_path)
         env["OPTISEARCH_STREAM_DUMP_BATCHES"] = str(dump_batches)
         env["OPTISEARCH_STREAM_DUMP_PREVIEW_TOKENS"] = str(preview_tokens)
         completed = subprocess.run(

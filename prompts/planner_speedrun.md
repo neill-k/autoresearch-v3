@@ -12,6 +12,8 @@ Hard constraints:
   - `candidate_class`: one of `ml`, `systems`, `hybrid`
   - `expected_proxy_signature`: one of `loss`, `runtime`, `both`
   - `changed_surfaces`: a subset of the named surfaces from `speedrun/region_manifest.json`
+  - `target_files`: the exact `speedrun/` files you expect the materializer to edit
+  - `code_anchors`: concrete symbols, classes, functions, or nearby strings that identify where the change belongs
 - Do not propose tokenizer changes, explicit train/val stream changes, or extra `torch._inductor.config` / `torch.compile` flag changes.
 - Use the current baseline as the parent for every proposal.
 - Prefer surgical diffs that are plausible to rank on GB10.
@@ -25,6 +27,8 @@ Planning guidance:
 - `hybrid` candidates must make both the ML and systems story legible.
 - Treat historical failures and stale experiments as evidence, not as mandatory requeues.
 - Keep proposals compact and concrete enough to materialize into one committed diff.
+- Do not emit abstract research themes. Every proposal must be specific enough that an agent can open the named file, navigate by the listed anchors, and make one concrete admissible edit.
+- If you cannot name target files and anchors for an idea, do not propose it.
 
 Output:
 - Return structured JSON only.

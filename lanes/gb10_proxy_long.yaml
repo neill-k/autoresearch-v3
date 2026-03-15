@@ -12,9 +12,13 @@ launcher:
   torchrun_args:
     - --standalone
 overrides:
+  local_attn_backend: sdpa
+  local_compile_mode: eager
+  local_kernel_mode: eager
   num_scheduled_iterations: 320
   num_extension_iterations: 32
-  val_tokens: 2097152
+  val_batch_size: 8192
+  val_tokens: 32768
   val_loss_every: 64
   stage_batch_multipliers:
     - 0.125

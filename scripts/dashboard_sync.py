@@ -11,7 +11,8 @@ from pathlib import Path
 from db import ROOT, STATE_DIR
 
 
-DEFAULT_DASHBOARD_ROOT = ROOT.parent / "autoresearch-v2-dashboard"
+DEFAULT_DASHBOARD_ROOT = ROOT.parent / "autoresearch-v3-dashboard"
+FALLBACK_DASHBOARD_ROOT = ROOT.parent / "autoresearch-v2-dashboard"
 LOG_PATH = STATE_DIR / "dashboard_sync.log"
 LOCK_PATH = STATE_DIR / "dashboard_sync.lock"
 
@@ -54,7 +55,11 @@ def run(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
 
 def dashboard_root() -> Path:
     configured = os.environ.get("AUTORESEARCH_DASHBOARD_ROOT")
-    return Path(configured).expanduser().resolve() if configured else DEFAULT_DASHBOARD_ROOT.resolve()
+    if configured:
+        return Path(configured).expanduser().resolve()
+    if DEFAULT_DASHBOARD_ROOT.exists():
+        return DEFAULT_DASHBOARD_ROOT.resolve()
+    return FALLBACK_DASHBOARD_ROOT.resolve()
 
 
 def current_branch(repo_root: Path) -> str:
@@ -87,7 +92,8 @@ def main() -> int:
             log(f"sync failed ({args.reason}): {sync.stderr.strip() or sync.stdout.strip()}")
             return sync.returncode
 
-        status = run(["git", "status", "--porcelain", "--", "data/dashboard.json"], cwd=target)
+        tracked_paths = ["data/dashboard.json", "public/data/experiments"]
+        status = run(["git", "status", "--porcelain", "--"] + tracked_paths, cwd=target)
         if status.returncode != 0:
             log(f"status failed ({args.reason}): {status.stderr.strip() or status.stdout.strip()}")
             return status.returncode
@@ -95,13 +101,13 @@ def main() -> int:
             log(f"no dashboard changes to publish ({args.reason})")
             return 0
 
-        add = run(["git", "add", "--", "data/dashboard.json"], cwd=target)
+        add = run(["git", "add", "--"] + tracked_paths, cwd=target)
         if add.returncode != 0:
             log(f"git add failed ({args.reason}): {add.stderr.strip() or add.stdout.strip()}")
             return add.returncode
 
         commit_message = f"dashboard: sync snapshot ({args.reason})"
-        commit = run(["git", "commit", "-m", commit_message, "--", "data/dashboard.json"], cwd=target)
+        commit = run(["git", "commit", "-m", commit_message], cwd=target)
         if commit.returncode != 0:
             output = commit.stderr.strip() or commit.stdout.strip()
             if "nothing to commit" in output.lower():

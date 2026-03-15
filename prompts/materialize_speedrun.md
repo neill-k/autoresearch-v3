@@ -12,6 +12,7 @@ Hard constraints:
 - Keep the diff compact and readable.
 - Respect the experiment's `candidate_class`, `expected_proxy_signature`, and `changed_surfaces`.
 - Stop only after there is a real committed diff under `speedrun/`.
+- Use the proposal's `target_files` and `code_anchors` as concrete grounding. Inspect the code and make the change; do not stop at a high-level plan.
 
 Output:
 - Return structured JSON only.
